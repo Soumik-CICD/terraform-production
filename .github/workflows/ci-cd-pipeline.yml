@@ -1,0 +1,382 @@
+name: CI/CD Pipeline with AWS CodeDeploy
+
+on:
+  push:
+    branches: [ main, develop, feature/* ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'development'
+        type: choice
+        options:
+        - development
+        - qa
+        - production
+      action:
+        description: 'Action to perform'
+        required: true
+        default: 'plan'
+        type: choice
+        options:
+        - plan
+        - apply
+        - destroy
+
+env:
+  AWS_REGION: us-east-1
+  TERRAFORM_VERSION: "1.5.0"
+
+jobs:
+  # Security and Quality Checks
+  security-scan:
+    name: Security & Quality Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: Run Checkov for IaC security
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          framework: terraform
+          output_format: sarif
+          output_file_path: checkov-results.sarif
+
+      - name: Upload Checkov scan results
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'checkov-results.sarif'
+
+  # Terraform Validation and Planning
+  terraform-validate:
+    name: Terraform Validation
+    runs-on: ubuntu-latest
+    needs: security-scan
+    strategy:
+      matrix:
+        environment: [development, qa, production]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          pip install awscli boto3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Format Check
+        run: |
+          terraform fmt -check -recursive
+          echo "✅ Terraform formatting is correct"
+
+      - name: Terraform Init
+        run: |
+          cd environments
+          terraform init -backend=false
+
+      - name: Terraform Validate
+        run: |
+          cd environments
+          terraform validate
+
+      - name: Terraform Plan
+        run: |
+          cd environments
+          terraform plan \
+            -var-file="${{ matrix.environment }}.tfvars" \
+            -out="${{ matrix.environment }}-plan.tfplan" \
+            -detailed-exitcode
+        continue-on-error: true
+
+      - name: Upload Terraform Plan
+        uses: actions/upload-artifact@v3
+        with:
+          name: terraform-plan-${{ matrix.environment }}
+          path: environments/${{ matrix.environment }}-plan.tfplan
+
+  # Build and Test Application
+  build-test:
+    name: Build & Test Application
+    runs-on: ubuntu-latest
+    needs: security-scan
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          pip install -r scripts/requirements.txt
+
+      - name: Run unit tests
+        run: |
+          echo "Running unit tests..."
+          # Add your test commands here
+          # python -m pytest tests/
+
+      - name: Build Docker image
+        run: |
+          docker build -t my-app:${{ github.sha }} .
+          docker tag my-app:${{ github.sha }} my-app:latest
+
+      - name: Run integration tests
+        run: |
+          echo "Running integration tests..."
+          # Add your integration test commands here
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v3
+        with:
+          name: test-results
+          path: test-results/
+
+  # Deploy to Development
+  deploy-development:
+    name: Deploy to Development
+    runs-on: ubuntu-latest
+    needs: [terraform-validate, build-test]
+    if: github.ref == 'refs/heads/develop' || github.event.inputs.environment == 'development'
+    environment: development
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download Terraform Plan
+        uses: actions/download-artifact@v3
+        with:
+          name: terraform-plan-development
+
+      - name: Deploy Infrastructure
+        run: |
+          cd environments
+          terraform init
+          terraform apply development-plan.tfplan -auto-approve
+
+      - name: Deploy Application with CodeDeploy
+        run: |
+          # Create deployment group if it doesn't exist
+          aws deploy create-deployment-group \
+            --application-name my-app \
+            --deployment-group-name my-app-development \
+            --deployment-config-name CodeDeployDefault.ECSAllAtOnce \
+            --ecs-services serviceName=my-app-development,clusterName=my-app-development \
+            --region ${{ env.AWS_REGION }} || true
+
+          # Create deployment
+          aws deploy create-deployment \
+            --application-name my-app \
+            --deployment-group-name my-app-development \
+            --revision revisionType=AppSpecContent,appSpecContent='{"version":0.1,"Resources":[{"TargetService":{"Type":"AWS::ECS::Service","Properties":{"TaskDefinition":"arn:aws:ecs:us-east-1:123456789012:task-definition/my-app-development","LoadBalancerInfo":{"ContainerName":"my-app","ContainerPort":8080}}}}]}' \
+            --region ${{ env.AWS_REGION }}
+
+  # Deploy to QA
+  deploy-qa:
+    name: Deploy to QA
+    runs-on: ubuntu-latest
+    needs: [terraform-validate, build-test]
+    if: github.ref == 'refs/heads/develop' || github.event.inputs.environment == 'qa'
+    environment: qa
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download Terraform Plan
+        uses: actions/download-artifact@v3
+        with:
+          name: terraform-plan-qa
+
+      - name: Deploy Infrastructure
+        run: |
+          cd environments
+          terraform init
+          terraform apply qa-plan.tfplan -auto-approve
+
+      - name: Deploy Application with CodeDeploy
+        run: |
+          # Create deployment group if it doesn't exist
+          aws deploy create-deployment-group \
+            --application-name my-app \
+            --deployment-group-name my-app-qa \
+            --deployment-config-name CodeDeployDefault.ECSAllAtOnce \
+            --ecs-services serviceName=my-app-qa,clusterName=my-app-qa \
+            --region ${{ env.AWS_REGION }} || true
+
+          # Create deployment
+          aws deploy create-deployment \
+            --application-name my-app \
+            --deployment-group-name my-app-qa \
+            --revision revisionType=AppSpecContent,appSpecContent='{"version":0.1,"Resources":[{"TargetService":{"Type":"AWS::ECS::Service","Properties":{"TaskDefinition":"arn:aws:ecs:us-east-1:123456789012:task-definition/my-app-qa","LoadBalancerInfo":{"ContainerName":"my-app","ContainerPort":8080}}}}]}' \
+            --region ${{ env.AWS_REGION }}
+
+  # Deploy to Production
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [terraform-validate, build-test]
+    if: github.ref == 'refs/heads/main' || github.event.inputs.environment == 'production'
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download Terraform Plan
+        uses: actions/download-artifact@v3
+        with:
+          name: terraform-plan-production
+
+      - name: Deploy Infrastructure
+        run: |
+          cd environments
+          terraform init
+          terraform apply production-plan.tfplan -auto-approve
+
+      - name: Deploy Application with CodeDeploy (Blue/Green)
+        run: |
+          # Create deployment group if it doesn't exist
+          aws deploy create-deployment-group \
+            --application-name my-app \
+            --deployment-group-name my-app-production \
+            --deployment-config-name CodeDeployDefault.ECSAllAtOnce \
+            --ecs-services serviceName=my-app-production,clusterName=my-app-production \
+            --auto-scaling-groups my-app-production-asg \
+            --region ${{ env.AWS_REGION }} || true
+
+          # Create blue/green deployment
+          aws deploy create-deployment \
+            --application-name my-app \
+            --deployment-group-name my-app-production \
+            --deployment-config-name CodeDeployDefault.ECSAllAtOnce \
+            --revision revisionType=AppSpecContent,appSpecContent='{"version":0.1,"Resources":[{"TargetService":{"Type":"AWS::ECS::Service","Properties":{"TaskDefinition":"arn:aws:ecs:us-east-1:123456789012:task-definition/my-app-production","LoadBalancerInfo":{"ContainerName":"my-app","ContainerPort":8080}}}}]}' \
+            --region ${{ env.AWS_REGION }}
+
+  # Post-deployment validation
+  post-deployment-validation:
+    name: Post-deployment Validation
+    runs-on: ubuntu-latest
+    needs: [deploy-development, deploy-qa, deploy-production]
+    if: always()
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          pip install requests boto3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run health checks
+        run: |
+          python scripts/health-check.py
+
+      - name: Run smoke tests
+        run: |
+          python scripts/smoke-tests.py
+
+  # Notifications
+  notify:
+    name: Send Notifications
+    runs-on: ubuntu-latest
+    needs: [post-deployment-validation]
+    if: always()
+    steps:
+      - name: Notify Slack
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+        if: always()
+
+      - name: Create deployment summary
+        run: |
+          echo "## Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **Status**: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: ${{ github.event.inputs.environment || 'auto' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY

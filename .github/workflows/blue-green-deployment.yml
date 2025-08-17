@@ -1,0 +1,219 @@
+name: Blue/Green Deployment with AWS CodeDeploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment for blue/green deployment'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+        - production
+        - qa
+      deployment_type:
+        description: 'Deployment type'
+        required: true
+        default: 'blue-green'
+        type: choice
+        options:
+        - blue-green
+        - canary
+        - linear
+      rollback_on_failure:
+        description: 'Enable automatic rollback on failure'
+        required: true
+        default: true
+        type: boolean
+
+env:
+  AWS_REGION: us-east-1
+  TERRAFORM_VERSION: "1.5.0"
+
+jobs:
+  # Pre-deployment validation
+  pre-deployment-validation:
+    name: Pre-deployment Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          pip install boto3 requests
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validate current deployment
+        run: |
+          python scripts/validate-deployment.py --environment ${{ github.event.inputs.environment }}
+
+      - name: Run pre-deployment tests
+        run: |
+          python scripts/pre-deployment-tests.py --environment ${{ github.event.inputs.environment }}
+
+  # Blue/Green Deployment
+  blue-green-deployment:
+    name: Blue/Green Deployment
+    runs-on: ubuntu-latest
+    needs: pre-deployment-validation
+    environment: ${{ github.event.inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          pip install boto3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create new task definition
+        run: |
+          python scripts/create-task-definition.py \
+            --environment ${{ github.event.inputs.environment }} \
+            --image-tag ${{ github.sha }}
+
+      - name: Start blue/green deployment
+        run: |
+          python scripts/start-blue-green-deployment.py \
+            --environment ${{ github.event.inputs.environment }} \
+            --deployment-type ${{ github.event.inputs.deployment_type }} \
+            --rollback-on-failure ${{ github.event.inputs.rollback_on_failure }}
+
+      - name: Monitor deployment progress
+        run: |
+          python scripts/monitor-deployment.py \
+            --environment ${{ github.event.inputs.environment }} \
+            --timeout 1800
+
+      - name: Validate new deployment
+        run: |
+          python scripts/validate-new-deployment.py \
+            --environment ${{ github.event.inputs.environment }}
+
+  # Post-deployment validation
+  post-deployment-validation:
+    name: Post-deployment Validation
+    runs-on: ubuntu-latest
+    needs: blue-green-deployment
+    if: always()
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          pip install boto3 requests
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run health checks
+        run: |
+          python scripts/health-check.py --environment ${{ github.event.inputs.environment }}
+
+      - name: Run smoke tests
+        run: |
+          python scripts/smoke-tests.py --environment ${{ github.event.inputs.environment }}
+
+      - name: Performance testing
+        run: |
+          python scripts/performance-test.py --environment ${{ github.event.inputs.environment }}
+
+      - name: Update deployment status
+        run: |
+          python scripts/update-deployment-status.py \
+            --environment ${{ github.event.inputs.environment }} \
+            --status success
+
+  # Rollback (if needed)
+  rollback:
+    name: Rollback Deployment
+    runs-on: ubuntu-latest
+    needs: [blue-green-deployment, post-deployment-validation]
+    if: failure() && github.event.inputs.rollback_on_failure == 'true'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Install dependencies
+        run: |
+          pip install boto3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Execute rollback
+        run: |
+          python scripts/rollback-deployment.py \
+            --environment ${{ github.event.inputs.environment }}
+
+      - name: Update deployment status
+        run: |
+          python scripts/update-deployment-status.py \
+            --environment ${{ github.event.inputs.environment }} \
+            --status rolled_back
+
+  # Notifications
+  notify:
+    name: Send Notifications
+    runs-on: ubuntu-latest
+    needs: [post-deployment-validation, rollback]
+    if: always()
+    steps:
+      - name: Notify Slack
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+        if: always()
+
+      - name: Create deployment summary
+        run: |
+          echo "## Blue/Green Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **Status**: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Deployment Type**: ${{ github.event.inputs.deployment_type }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Rollback Enabled**: ${{ github.event.inputs.rollback_on_failure }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
